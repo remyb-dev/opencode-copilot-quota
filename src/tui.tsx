@@ -8,7 +8,7 @@
  * - opencode 2.x loads `default.setup(context)`      (CLI plugin API v2)
  * Each loader ignores the other's key, so the same file works on both.
  */
-import type { TuiPlugin, TuiPluginModule } from "@opencode-ai/plugin/tui"
+import type { TuiPlugin, TuiPluginModule, TuiHostSlotMap } from "@opencode-ai/plugin/tui"
 import type { BoxRenderable, Renderable, RGBA } from "@opentui/core"
 import { useTerminalDimensions, type JSX } from "@opentui/solid"
 import { createEffect, createSignal, on, onCleanup, Show, type Accessor } from "solid-js"
@@ -369,7 +369,8 @@ type Host = {
     views: {
       sidebar: () => JSX.Element
       /** `width`: columns available for the summary, used to pick a variant that fits. */
-      bottomBar?: (width: Accessor<number>) => JSX.Element
+      /** `strict`: show nothing rather than overflow when even the shortest variant does not fit. */
+      bottomBar?: (width: Accessor<number>, strict?: boolean) => JSX.Element
     },
     order: number,
   ) => (() => void) | void
@@ -414,11 +415,11 @@ function start(host: Host): () => void {
         return <QuotaView {...view} />
       },
       bottomBar: opts.bottomBar
-        ? (width) => (
+        ? (width, strict) => (
             // always render a container: slot entries with an empty first render are dropped
             <box flexDirection="row" flexShrink={0}>
               <Show when={sidebarViews() === 0}>
-                <CompactQuotaView {...view} width={width} />
+                <CompactQuotaView {...view} width={width} strict={strict} />
               </Show>
             </box>
           )
@@ -466,7 +467,7 @@ type Segment = { text: string; fg: RGBA }
  * Usage is in warning color when above the budget; `⚠ ~N d` only appears when the projection
  * exceeds the quota.
  */
-function CompactQuotaView(props: ViewProps & { width: Accessor<number> }) {
+function CompactQuotaView(props: ViewProps & { width: Accessor<number>; strict?: boolean }) {
   const t = props.t
   const perDay = props.workDays.size < 7 ? t.perWorkDay : t.perDay
   const c = () => props.colors()
@@ -502,7 +503,8 @@ function CompactQuotaView(props: ViewProps & { width: Accessor<number> }) {
       [head, percent, ...runout, end],
     ]
     const length = (v: Segment[]) => v.reduce((n, seg) => n + seg.text.length, 0)
-    return variants.find((v) => length(v) <= props.width()) ?? variants[variants.length - 1]
+    const fit = variants.find((v) => length(v) <= props.width())
+    return fit ?? (props.strict ? [] : variants[variants.length - 1])
   }
 
   return (
@@ -582,6 +584,107 @@ function QuotaView(props: ViewProps) {
 /** Columns kept, when possible, for the directory on the left of the status line. */
 const STATUS_MIN_DIRECTORY = 12
 
+/** Gap kept between the summary and opencode's details on the right of the status line. */
+const STATUS_GAP = 2
+/** Interval at which the 1.x busy-state overlay is repositioned. */
+const OVERLAY_POLL_MS = 250
+
+type V1SlotInput = TuiHostSlotMap["session_prompt"]
+
+/**
+ * The 1.x session prompt, as opencode renders it, plus the bottom-bar summary on its status
+ * line (directory … context · cost · commands), which has no plugin slot:
+ *
+ * - idle: the left part of that line is the prompt `hint`, so the summary is given as a hint
+ *   (directory on the left, summary on the right, just before opencode's details);
+ * - busy: opencode replaces the hint by its spinner and `esc interrupt`, so the summary is
+ *   overlaid on the same line, right-aligned before the details, at a position measured from
+ *   the prompt's layout (status line = last child of the prompt box, details = its last child).
+ *
+ * Hidden while retrying, since the line then holds the retry message.
+ */
+function V1SessionPrompt(props: {
+  api: Parameters<TuiPlugin>[0]
+  input: V1SlotInput
+  render: (width: Accessor<number>, strict?: boolean) => JSX.Element
+}) {
+  const api = props.api
+  const input = props.input
+
+  // Idle: the hint takes exactly the space left by opencode's details (flex basis 0, grow 1).
+  // Measure it to pick a variant that fits, keeping the gap and a few columns for the directory.
+  const [hintWidth, setHintWidth] = createSignal(0)
+  const hintSummaryWidth = () => hintWidth() - STATUS_GAP - STATUS_MIN_DIRECTORY
+
+  // Busy: overlay position, relative to the wrapper.
+  const status = () => api.state.session.status(input.session_id)?.type ?? "idle"
+  const [overlay, setOverlay] = createSignal<{ top: number; right: number; width: number }>()
+  let wrapper: BoxRenderable | undefined
+  const place = () => {
+    const prompt = wrapper?.isDestroyed ? undefined : (wrapper?.getChildren()[0] as Renderable | undefined)
+    const line = prompt?.getChildren().at(-1)
+    const parts = line?.getChildren() ?? []
+    // [left (spinner, esc interrupt), right (details)]; a single part means retry
+    if (!wrapper || !line || parts.length < 2) return setOverlay(undefined)
+    const [left, right] = [parts[0]!, parts[parts.length - 1]!]
+    const leftUsed = left.getChildren().reduce((total, item) => total + item.width + 1, 0)
+    const next = {
+      top: line.y - wrapper.y,
+      right: wrapper.x + wrapper.width - right.x + STATUS_GAP,
+      width: right.x - STATUS_GAP - (left.x + leftUsed + STATUS_GAP),
+    }
+    const prev = overlay()
+    if (!prev || prev.top !== next.top || prev.right !== next.right || prev.width !== next.width) setOverlay(next)
+  }
+  createEffect(() => {
+    if (status() !== "busy") return setOverlay(undefined)
+    const timer = setInterval(place, OVERLAY_POLL_MS)
+    queueMicrotask(place)
+    onCleanup(() => clearInterval(timer))
+  })
+
+  return (
+    <box flexShrink={0} ref={(el: BoxRenderable) => (wrapper = el)}>
+      <api.ui.Prompt
+        sessionID={input.session_id}
+        visible={input.visible}
+        disabled={input.disabled}
+        onSubmit={input.on_submit}
+        ref={input.ref}
+        right={<api.ui.Slot name="session_prompt_right" session_id={input.session_id} />}
+        hint={
+          <box
+            flexDirection="row"
+            flexGrow={1}
+            flexShrink={1}
+            flexBasis={0}
+            minWidth={0}
+            onSizeChange={function () {
+              setHintWidth(this.width)
+            }}
+            justifyContent="space-between"
+            gap={STATUS_GAP}
+            marginLeft={1}
+            marginRight={STATUS_GAP}
+          >
+            <text fg={api.theme.current.textMuted} flexShrink={1} wrapMode="none">
+              {api.state.path.directory}
+            </text>
+            {props.render(hintSummaryWidth)}
+          </box>
+        }
+      />
+      <Show when={overlay()}>
+        {(o) => (
+          <box position="absolute" top={o().top} right={o().right} flexDirection="row">
+            {props.render(() => o().width, true)}
+          </box>
+        )}
+      </Show>
+    </box>
+  )
+}
+
 const tui: TuiPlugin = async (api, options) => {
   const stop = start({
     options: options as Record<string, unknown> | undefined,
@@ -603,51 +706,12 @@ const tui: TuiPlugin = async (api, options) => {
         order,
         slots: {
           sidebar_content: () => views.sidebar(),
-          // The status line below the prompt (directory … context · cost · commands) has no
-          // plugin slot. Its left part is the prompt `hint`, so the bottom-bar view is shown
-          // by re-rendering the session prompt (`session_prompt` is a replace slot) with the
-          // same props as opencode, plus a hint: directory on the left, summary on the right,
-          // i.e. just before the context details.
+          // The status line below the prompt has no plugin slot: the session prompt is
+          // re-rendered (`session_prompt` is a replace slot) with the same props as opencode,
+          // plus the summary. See V1SessionPrompt.
           ...(bottomBar
             ? {
-                session_prompt: (_ctx, props) => {
-                  // The hint takes exactly the space left by opencode's own details (flex basis 0,
-                  // grow 1): measure it to pick a summary variant that fits, keeping the gap (2)
-                  // and a few columns for the directory.
-                  const [hintWidth, setHintWidth] = createSignal(0)
-                  const summaryWidth = () => hintWidth() - 2 - STATUS_MIN_DIRECTORY
-                  return (
-                    <api.ui.Prompt
-                      sessionID={props.session_id}
-                      visible={props.visible}
-                      disabled={props.disabled}
-                      onSubmit={props.on_submit}
-                      ref={props.ref}
-                      right={<api.ui.Slot name="session_prompt_right" session_id={props.session_id} />}
-                      hint={
-                        <box
-                          flexDirection="row"
-                          flexGrow={1}
-                          flexShrink={1}
-                          flexBasis={0}
-                          minWidth={0}
-                          onSizeChange={function () {
-                            setHintWidth(this.width)
-                          }}
-                          justifyContent="space-between"
-                          gap={2}
-                          marginLeft={1}
-                          marginRight={2}
-                        >
-                          <text fg={api.theme.current.textMuted} flexShrink={1} wrapMode="none">
-                            {api.state.path.directory}
-                          </text>
-                          {bottomBar(summaryWidth)}
-                        </box>
-                      }
-                    />
-                  )
-                },
+                session_prompt: (_ctx, props) => <V1SessionPrompt api={api} input={props} render={bottomBar} />,
               }
             : {}),
         },
