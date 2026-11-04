@@ -9,9 +9,9 @@
  * Each loader ignores the other's key, so the same file works on both.
  */
 import type { TuiPlugin, TuiPluginModule } from "@opencode-ai/plugin/tui"
-import type { JSX } from "@opentui/solid"
-import type { RGBA } from "@opentui/core"
-import { createSignal, Show, type Accessor } from "solid-js"
+import type { BoxRenderable, Renderable, RGBA } from "@opentui/core"
+import { useTerminalDimensions, type JSX } from "@opentui/solid"
+import { createEffect, createSignal, on, onCleanup, Show, type Accessor } from "solid-js"
 import { existsSync } from "fs"
 import { readFile } from "fs/promises"
 import { homedir } from "os"
@@ -34,6 +34,29 @@ type Options = {
   language: Language
   /** Sidebar slot order on opencode 1.x, lower = higher in the sidebar (default: 50) */
   order: number
+  /**
+   * Worked days of the week, as ISO weekday numbers: 1 = Monday … 7 = Sunday (0 is also
+   * accepted for Sunday). Default: every day. E.g. [1, 2, 3, 4, 5] = Monday to Friday.
+   * Only worked days count for the usage rate, the daily budget and the projection.
+   * Stored as JS `Date#getDay()` values (0 = Sunday … 6 = Saturday).
+   */
+  workDays: ReadonlySet<number>
+  /**
+   * Show a one-line summary in the status line at the very bottom (left of the session
+   * context/cost details) whenever the session sidebar is hidden (default: true).
+   */
+  bottomBar: boolean
+}
+
+const ALL_DAYS: ReadonlySet<number> = new Set([0, 1, 2, 3, 4, 5, 6])
+
+function parseWorkDays(v: unknown): ReadonlySet<number> {
+  if (!Array.isArray(v)) return ALL_DAYS
+  const days = new Set<number>()
+  for (const d of v) {
+    if (typeof d === "number" && Number.isInteger(d) && d >= 0 && d <= 7) days.add(d % 7)
+  }
+  return days.size > 0 ? days : ALL_DAYS
 }
 
 function detectLanguage(): Language {
@@ -58,6 +81,8 @@ function resolveOptions(raw: Readonly<Record<string, unknown>> | undefined): Opt
     minGapSeconds: num(raw?.minGapSeconds, 30),
     language: lang,
     order: num(raw?.order, 50),
+    workDays: parseWorkDays(raw?.workDays),
+    bottomBar: raw?.bottomBar !== false,
   }
 }
 
@@ -75,11 +100,18 @@ const MESSAGES = {
     remaining: (pct: number) => `remaining (${pct}%)`,
     reset: "Reset",
     days: "d",
+    workDays: "wd",
     budget: "Budget/day",
     usage: "usage/day",
+    budgetWork: "Budget/workday",
+    usageWork: "usage/workday",
     runout: (d: number) => `Runs out in ~${d} d at current pace`,
     projection: "End-of-month projection",
     overage: "Overage",
+    perDay: "/d",
+    perWorkDay: "/wd",
+    compactBudget: "budget",
+    compactUsage: "usage",
   },
   fr: {
     locale: "fr-FR",
@@ -90,11 +122,18 @@ const MESSAGES = {
     remaining: (pct: number) => `restants (${pct}%)`,
     reset: "Reset",
     days: "j",
+    workDays: "j ouvrés",
     budget: "Budget/jour",
     usage: "conso/jour",
+    budgetWork: "Budget/j ouvré",
+    usageWork: "conso/j ouvré",
     runout: (d: number) => `Épuisé dans ~${d} j au rythme actuel`,
     projection: "Projection fin de mois",
     overage: "Dépassement",
+    perDay: "/j",
+    perWorkDay: "/j ouvré",
+    compactBudget: "budget",
+    compactUsage: "conso",
   },
 } as const
 
@@ -238,19 +277,67 @@ function bar(ratio: number) {
   return { full: "█".repeat(filled), empty: "░".repeat(BAR_WIDTH - filled) }
 }
 
-function stats(q: Quota) {
+type WorkDays = ReadonlySet<number>
+
+/** Whether a date falls on a worked day (local time). */
+function isWorkDay(date: Date, workDays: WorkDays) {
+  return workDays.has(date.getDay())
+}
+
+function nextLocalMidnight(t: number) {
+  const d = new Date(t)
+  d.setHours(24, 0, 0, 0)
+  return d.getTime()
+}
+
+/** Number of worked days (fractional) between two timestamps. */
+function workDaysBetween(from: number, to: number, workDays: WorkDays) {
+  if (workDays.size >= 7) return Math.max(0, (to - from) / DAY)
+  let total = 0
+  for (let t = from; t < to; ) {
+    const next = Math.min(to, nextLocalMidnight(t))
+    if (isWorkDay(new Date(t), workDays)) total += (next - t) / DAY
+    t = next
+  }
+  return total
+}
+
+/** Timestamp reached after consuming `days` worked days starting at `from`. */
+function addWorkDays(from: number, days: number, workDays: WorkDays) {
+  if (workDays.size >= 7) return from + days * DAY
+  let t = from
+  let left = days
+  while (left > 0) {
+    const next = nextLocalMidnight(t)
+    if (isWorkDay(new Date(t), workDays)) {
+      const span = (next - t) / DAY
+      if (span >= left) return t + left * DAY
+      left -= span
+    }
+    t = next
+  }
+  return t
+}
+
+function stats(q: Quota, workDays: WorkDays) {
   const now = Date.now()
-  const daysLeft = Math.max(0, (q.resetAt.getTime() - now) / DAY)
+  const reset = q.resetAt.getTime()
+  const daysLeft = Math.max(0, (reset - now) / DAY)
   // billing period start = reset date - 1 month
-  const start = new Date(q.resetAt)
-  start.setUTCMonth(start.getUTCMonth() - 1)
-  const periodDays = (q.resetAt.getTime() - start.getTime()) / DAY
-  const elapsedDays = Math.max(0.5, (now - start.getTime()) / DAY)
-  const perDayUsed = q.used / elapsedDays
-  const perDayBudget = daysLeft > 0 ? q.remaining / daysLeft : q.remaining
-  const projected = q.used + perDayUsed * daysLeft
-  const runoutDays = perDayUsed > 0 ? q.remaining / perDayUsed : Infinity
-  return { daysLeft, periodDays, perDayUsed, perDayBudget, projected, runoutDays }
+  const startDate = new Date(q.resetAt)
+  startDate.setUTCMonth(startDate.getUTCMonth() - 1)
+  const start = startDate.getTime()
+  // all rates below are expressed per worked day
+  const periodWorkDays = workDaysBetween(start, reset, workDays)
+  const workDaysLeft = workDaysBetween(now, reset, workDays)
+  const elapsedWorkDays = Math.max(0.5, workDaysBetween(start, now, workDays))
+  const perDayUsed = q.used / elapsedWorkDays
+  const perDayBudget = workDaysLeft > 0 ? q.remaining / workDaysLeft : q.remaining
+  const projected = q.used + perDayUsed * workDaysLeft
+  // calendar days until the remaining credits run out at the current pace
+  const runoutDays =
+    perDayUsed > 0 ? (addWorkDays(now, q.remaining / perDayUsed, workDays) - now) / DAY : Infinity
+  return { daysLeft, workDaysLeft, periodWorkDays, perDayUsed, perDayBudget, projected, runoutDays }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -273,8 +360,19 @@ type Host = {
   colors: () => Colors
   /** Subscribes to "an assistant turn just finished"; returns an unsubscribe function. */
   onTurnEnd: (handler: () => void) => () => void
-  /** Mounts the view in the session sidebar; returns an unmount function when the API provides one. */
-  mount: (render: () => JSX.Element, order: number) => (() => void) | void
+  /**
+   * Mounts the views. `sidebar` goes into the session sidebar; `bottomBar`, when given and
+   * supported by the host, goes into the status line at the bottom of the session. Returns an unmount
+   * function when the API provides one.
+   */
+  mount: (
+    views: {
+      sidebar: () => JSX.Element
+      /** `width`: columns available for the summary, used to pick a variant that fits. */
+      bottomBar?: (width: Accessor<number>) => JSX.Element
+    },
+    order: number,
+  ) => (() => void) | void
 }
 
 function start(host: Host): () => void {
@@ -304,7 +402,30 @@ function start(host: Host): () => void {
   refresh(true)
   const timer = setInterval(() => refresh(true), opts.refreshMinutes * 60 * 1000)
   const unsubscribe = host.onTurnEnd(() => refresh())
-  const unmount = host.mount(() => <QuotaView colors={host.colors} quota={quota} error={error} t={t} />, opts.order)
+  // The sidebar view is only mounted while the sidebar is shown: count live instances to
+  // know whether the compact bottom-bar view should be displayed instead.
+  const [sidebarViews, setSidebarViews] = createSignal(0)
+  const view = { colors: host.colors, quota, error, t, workDays: opts.workDays }
+  const unmount = host.mount(
+    {
+      sidebar: () => {
+        setSidebarViews((n) => n + 1)
+        onCleanup(() => setSidebarViews((n) => n - 1))
+        return <QuotaView {...view} />
+      },
+      bottomBar: opts.bottomBar
+        ? (width) => (
+            // always render a container: slot entries with an empty first render are dropped
+            <box flexDirection="row" flexShrink={0}>
+              <Show when={sidebarViews() === 0}>
+                <CompactQuotaView {...view} width={width} />
+              </Show>
+            </box>
+          )
+        : undefined,
+    },
+    opts.order,
+  )
 
   return () => {
     clearInterval(timer)
@@ -313,15 +434,91 @@ function start(host: Host): () => void {
   }
 }
 
-function QuotaView(props: {
+type ViewProps = {
   colors: () => Colors
   quota: Accessor<Quota | undefined>
   error: Accessor<string | undefined>
   t: Messages
-}) {
+  workDays: WorkDays
+}
+
+function formatter(t: Messages) {
+  return (n: number) => Math.round(n).toLocaleString(t.locale).replace(/\u202f|\u00a0/g, " ")
+}
+
+/** Green when on track, yellow when consuming faster than the (worked) calendar, red below 10%. */
+function statusColor(q: Quota, s: ReturnType<typeof stats>, c: Colors) {
+  const r = q.entitlement ? q.remaining / q.entitlement : 0
+  const expected = s.periodWorkDays > 0 ? s.workDaysLeft / s.periodWorkDays : 0
+  if (r < 0.1) return c.error
+  if (r < expected * 0.8) return c.warning
+  return c.success
+}
+
+type Segment = { text: string; fg: RGBA }
+
+/**
+ * One-line summary for the bottom bar, ending with a separator. From the most to the least
+ * complete variant, the first one that fits in `width` columns is shown:
+ *   `Copilot 20% · 6 000 · budget 750 · usage 1 852 /d · ⚠ ~5 d  │`
+ *   `Copilot 20% · budget 750 · usage 1 852 /d · ⚠ ~5 d  │`
+ *   `Copilot 20% · ⚠ ~5 d  │`
+ * Usage is in warning color when above the budget; `⚠ ~N d` only appears when the projection
+ * exceeds the quota.
+ */
+function CompactQuotaView(props: ViewProps & { width: Accessor<number> }) {
   const t = props.t
+  const perDay = props.workDays.size < 7 ? t.perWorkDay : t.perDay
   const c = () => props.colors()
-  const fmt = (n: number) => Math.round(n).toLocaleString(t.locale).replace(/\u202f|\u00a0/g, " ")
+  const fmt = formatter(t)
+
+  const segments = (): Segment[] => {
+    const col = c()
+    const sep = { text: " · ", fg: col.muted }
+    const end = { text: "  │", fg: col.muted }
+    const head = { text: "Copilot ", fg: col.muted }
+    const q = props.quota()
+    if (!q) return props.error() ? [{ text: "Copilot ⚠", fg: col.error }, end] : []
+    if (q.unlimited) return [head, { text: t.unlimited, fg: col.success }, end]
+    const s = stats(q, props.workDays)
+    const percent = { text: `${Math.round(q.percentRemaining)}%`, fg: statusColor(q, s, col) }
+    const remaining = [sep, { text: fmt(q.remaining), fg: col.text }]
+    const rates = [
+      sep,
+      { text: `${t.compactBudget} `, fg: col.muted },
+      { text: fmt(s.perDayBudget), fg: col.text },
+      sep,
+      { text: `${t.compactUsage} `, fg: col.muted },
+      { text: fmt(s.perDayUsed), fg: s.perDayUsed > s.perDayBudget ? col.warning : col.text },
+      { text: ` ${perDay}`, fg: col.muted },
+    ]
+    const runout =
+      s.projected > q.entitlement
+        ? [sep, { text: `⚠ ~${Math.floor(s.runoutDays)} ${t.days}`, fg: col.warning }]
+        : []
+    const variants = [
+      [head, percent, ...remaining, ...rates, ...runout, end],
+      [head, percent, ...rates, ...runout, end],
+      [head, percent, ...runout, end],
+    ]
+    const length = (v: Segment[]) => v.reduce((n, seg) => n + seg.text.length, 0)
+    return variants.find((v) => length(v) <= props.width()) ?? variants[variants.length - 1]
+  }
+
+  return (
+    <text fg={c().muted} flexShrink={0} wrapMode="none">
+      {segments().map((seg) => (
+        <span style={{ fg: seg.fg }}>{seg.text}</span>
+      ))}
+    </text>
+  )
+}
+
+function QuotaView(props: ViewProps) {
+  const t = props.t
+  const partialWeek = props.workDays.size < 7
+  const c = () => props.colors()
+  const fmt = formatter(t)
 
   return (
     <box flexDirection="column" flexShrink={0}>
@@ -336,15 +533,9 @@ function QuotaView(props: {
         fallback={<text fg={props.error() ? c().error : c().muted}>{props.error() ?? t.loading}</text>}
       >
         {(q) => {
-          const s = () => stats(q())
+          const s = () => stats(q(), props.workDays)
           const ratio = () => (q().entitlement ? q().remaining / q().entitlement : 0)
-          const color = () => {
-            const r = ratio()
-            const expected = s().daysLeft / s().periodDays
-            if (r < 0.1) return c().error
-            if (r < expected * 0.8) return c().warning
-            return c().success
-          }
+          const color = () => statusColor(q(), s(), c())
           return (
             <Show when={!q().unlimited} fallback={<text fg={c().success}>{t.unlimited}</text>}>
               <text>
@@ -360,10 +551,11 @@ function QuotaView(props: {
               <text fg={c().muted}>
                 {t.reset} {q().resetAt.toLocaleDateString(t.locale, { day: "numeric", month: "short" })} ·{" "}
                 {Math.ceil(s().daysLeft)} {t.days}
+                {partialWeek ? ` (${Math.ceil(s().workDaysLeft)} ${t.workDays})` : ""}
               </text>
               <text fg={c().muted}>
-                {t.budget} <span style={{ fg: c().text }}>{fmt(s().perDayBudget)}</span> · {t.usage}{" "}
-                <span style={{ fg: c().text }}>{fmt(s().perDayUsed)}</span>
+                {partialWeek ? t.budgetWork : t.budget} <span style={{ fg: c().text }}>{fmt(s().perDayBudget)}</span> ·{" "}
+                {partialWeek ? t.usageWork : t.usage} <span style={{ fg: c().text }}>{fmt(s().perDayUsed)}</span>
               </text>
               <text fg={s().projected > q().entitlement ? c().warning : c().muted}>
                 {s().projected > q().entitlement
@@ -387,6 +579,9 @@ function QuotaView(props: {
 /* opencode 1.x adapter (@opencode-ai/plugin/tui)                             */
 /* -------------------------------------------------------------------------- */
 
+/** Columns kept, when possible, for the directory on the left of the status line. */
+const STATUS_MIN_DIRECTORY = 12
+
 const tui: TuiPlugin = async (api, options) => {
   const stop = start({
     options: options as Record<string, unknown> | undefined,
@@ -402,8 +597,61 @@ const tui: TuiPlugin = async (api, options) => {
       }
     },
     onTurnEnd: (handler) => api.event.on("session.idle", handler),
-    mount: (render, order) => {
-      api.slots.register({ order, slots: { sidebar_content: () => render() } })
+    mount: (views, order) => {
+      const bottomBar = views.bottomBar
+      api.slots.register({
+        order,
+        slots: {
+          sidebar_content: () => views.sidebar(),
+          // The status line below the prompt (directory … context · cost · commands) has no
+          // plugin slot. Its left part is the prompt `hint`, so the bottom-bar view is shown
+          // by re-rendering the session prompt (`session_prompt` is a replace slot) with the
+          // same props as opencode, plus a hint: directory on the left, summary on the right,
+          // i.e. just before the context details.
+          ...(bottomBar
+            ? {
+                session_prompt: (_ctx, props) => {
+                  // The hint takes exactly the space left by opencode's own details (flex basis 0,
+                  // grow 1): measure it to pick a summary variant that fits, keeping the gap (2)
+                  // and a few columns for the directory.
+                  const [hintWidth, setHintWidth] = createSignal(0)
+                  const summaryWidth = () => hintWidth() - 2 - STATUS_MIN_DIRECTORY
+                  return (
+                    <api.ui.Prompt
+                      sessionID={props.session_id}
+                      visible={props.visible}
+                      disabled={props.disabled}
+                      onSubmit={props.on_submit}
+                      ref={props.ref}
+                      right={<api.ui.Slot name="session_prompt_right" session_id={props.session_id} />}
+                      hint={
+                        <box
+                          flexDirection="row"
+                          flexGrow={1}
+                          flexShrink={1}
+                          flexBasis={0}
+                          minWidth={0}
+                          onSizeChange={function () {
+                            setHintWidth(this.width)
+                          }}
+                          justifyContent="space-between"
+                          gap={2}
+                          marginLeft={1}
+                          marginRight={2}
+                        >
+                          <text fg={api.theme.current.textMuted} flexShrink={1} wrapMode="none">
+                            {api.state.path.directory}
+                          </text>
+                          {bottomBar(summaryWidth)}
+                        </box>
+                      }
+                    />
+                  )
+                },
+              }
+            : {}),
+        },
+      })
     },
   })
   api.lifecycle.onDispose(stop)
@@ -435,8 +683,59 @@ type V2Context = {
     readonly on: (type: string, handler: (event: unknown) => void) => () => void
   }
   readonly ui: {
-    readonly slot: (claim: { readonly append: "sidebar.content"; readonly render: (input: unknown) => JSX.Element }) => () => void
+    readonly slot: (
+      claim:
+        | { readonly append: "sidebar.content"; readonly render: (input: unknown) => JSX.Element }
+        | { readonly after: "prompt.footer.file"; readonly render: (input: V2PromptFooterInput) => JSX.Element },
+    ) => () => void
   }
+}
+/** Input of the v2 `prompt.footer.*` slots. */
+type V2PromptFooterInput = { readonly sessionID?: string; readonly mode: "normal" | "shell"; readonly showDetails: boolean }
+
+/** Gap between the items of the v2 prompt footer row. */
+const V2_FOOTER_GAP = 2
+
+/**
+ * v2 bottom-bar host. Placed right after `prompt.footer.file`, i.e. a direct child of the
+ * footer row, just before opencode's own details (context · cost, commands). The row is
+ * `[location (flexible)] [file] [this] [opencode details…]`: the summary may use what is
+ * left once opencode's items and the gaps are taken, keeping a few columns for the location.
+ * Measured from public renderable getters on size/terminal changes, plus a slow poll since
+ * opencode's own items change size without notifying plugins.
+ */
+function V2StatusSummary(props: {
+  input: V2PromptFooterInput
+  render: (width: Accessor<number>) => JSX.Element
+}) {
+  const [width, setWidth] = createSignal(0)
+  let self: BoxRenderable | undefined
+  const measure = () => {
+    const row = self?.parent as Renderable | null | undefined
+    if (!self || !row || self.isDestroyed) return
+    const items = row.getChildren()
+    const others = items
+      .filter((item, index) => index > 0 && item !== self)
+      .reduce((total, item) => total + item.width, 0)
+    setWidth(row.width - others - V2_FOOTER_GAP * (items.length - 1) - STATUS_MIN_DIRECTORY)
+  }
+  const terminal = useTerminalDimensions()
+  createEffect(on(terminal, () => queueMicrotask(measure), { defer: true }))
+  const timer = setInterval(measure, 1000)
+  onCleanup(() => clearInterval(timer))
+  return (
+    <box
+      flexDirection="row"
+      flexShrink={0}
+      ref={(el: BoxRenderable) => {
+        self = el
+        queueMicrotask(measure)
+      }}
+      onSizeChange={() => queueMicrotask(measure)}
+    >
+      <Show when={props.input.sessionID && props.input.mode === "normal"}>{props.render(width)}</Show>
+    </box>
+  )
 }
 
 function setup(context: V2Context) {
@@ -459,7 +758,19 @@ function setup(context: V2Context) {
       )
       return () => stops.forEach((stop) => stop())
     },
-    mount: (render) => context.ui.slot({ append: "sidebar.content", render: () => render() }),
+    mount: (views) => {
+      const bottomBar = views.bottomBar
+      const stops = [context.ui.slot({ append: "sidebar.content", render: () => views.sidebar() })]
+      if (bottomBar) {
+        stops.push(
+          context.ui.slot({
+            after: "prompt.footer.file",
+            render: (input: V2PromptFooterInput) => <V2StatusSummary input={input} render={bottomBar} />,
+          }),
+        )
+      }
+      return () => stops.forEach((stop) => stop())
+    },
   })
 }
 

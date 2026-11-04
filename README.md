@@ -19,6 +19,7 @@ End-of-month projection 17 917
 - **Daily budget** (what you can spend per day until the reset) vs. your **actual daily usage**
 - **Projection** at the end of the period, or a warning `Runs out in ~N d at current pace`
 - Overage count when relevant
+- **Compact one-line summary in the bottom status line** when the sidebar is hidden
 - English and French UI
 
 > Copilot does not expose a raw token balance. Plans with token-based billing are measured in **premium credits** (computed from tokens consumed and model multipliers), which is what this plugin displays.
@@ -88,6 +89,47 @@ Then restart opencode (1.x), or wait for the automatic reload (2.x).
 | `refreshMinutes` | `5`         | Periodic refresh interval.                                                       |
 | `minGapSeconds`  | `30`        | Minimum delay between two refreshes triggered by session activity.               |
 | `order`          | `50`        | Position in the sidebar, lower = higher (opencode 1.x only).                     |
+| `workDays`       | every day   | Worked days of the week, `1` = Monday … `7` = Sunday. See below.                 |
+| `bottomBar`      | `true`      | Compact summary in the status line when the sidebar is hidden.                   |
+
+### Worked days
+
+By default every calendar day counts. If you only use Copilot on some days of the week, list them in `workDays` to refine the prediction. Days are ISO weekday numbers: `1` = Monday, `2` = Tuesday, … `7` = Sunday (`0` is also accepted for Sunday).
+
+```json
+{ "workDays": [1, 2, 3, 4, 5] }
+```
+
+| Example           | Meaning                         |
+| ----------------- | ------------------------------- |
+| `[1, 2, 3, 4, 5]` | Monday to Friday                |
+| `[1, 2, 3, 4]`    | Monday to Thursday (4-day week) |
+| `[1, 2, 4, 5]`    | Every weekday but Wednesday     |
+| `[0, 1, 2, 3, 4]` | Sunday to Thursday              |
+
+The daily usage, the daily budget, the projection and the bar color are then computed over **worked days only** (weekdays are evaluated in local time). The labels become `Budget/workday` / `usage/workday`, and the reset line also shows the worked days left:
+
+```
+Reset Nov 1 · 19 d (13 wd)
+Budget/workday 1 745 · usage/workday 810
+```
+
+The `Runs out in ~N d` warning remains expressed in calendar days. Invalid values are ignored; an empty or invalid list means every day.
+
+### Bottom bar
+
+When the session sidebar is hidden (narrow terminal, or toggled off with `session.sidebar.toggle`), a one-line summary is shown in the status line at the very bottom, just left of the session context details:
+
+```
+~/dev/my-project     Copilot 20% · 6 000 · budget 750 · usage 1 852 /d · ⚠ ~5 d  │  45.2K (23%)  ctrl+p commands
+```
+
+Remaining percentage (colored like the progress bar), remaining credits, daily budget and daily usage (`/wd` with `workDays`; usage turns yellow when above the budget), and the run-out delay when the projection exceeds the quota, followed by a separator. When space is short, the remaining credits, then the budget and usage, are dropped (`Copilot 20% · ⚠ ~5 d  │`); opencode's own details are never truncated, the directory is. It disappears as soon as the sidebar is shown again, and while a response is being generated (opencode then uses that part of the line for the spinner).
+
+Set `"bottomBar": false` to disable it. How it is inserted depends on the opencode version:
+
+- **opencode 2.x**: through the public `prompt.footer.file` slot (placed right after it, i.e. just before opencode's details). The available width is measured from the footer row and re-checked every second, since opencode's own items can change size without notifying plugins.
+- **opencode 1.x**: that status line has no plugin slot. The plugin re-renders the session prompt through the `session_prompt` slot, with the same properties as opencode, and puts the summary in the prompt `hint` (the left part of the line, normally the directory). Consequences: another plugin replacing `session_prompt` would conflict with it, and the directory shown is the project directory. With `"bottomBar": false`, the stock prompt is kept.
 
 ## When is the data refreshed?
 
@@ -116,7 +158,7 @@ GET https://api.github.com/copilot_internal/user
 
 and uses `quota_snapshots.premium_interactions` (`entitlement`, `remaining`, `credits_used`, `percent_remaining`, `overage_count`) and `quota_reset_date_utc`. The token is never sent anywhere else.
 
-The daily usage is `credits used / days elapsed since the period start`, and the projection extrapolates that rate to the reset date.
+The daily usage is `credits used / days elapsed since the period start`, and the projection extrapolates that rate to the reset date. With `workDays` set, only worked days are counted in both.
 
 > ⚠️ `copilot_internal/user` is an **undocumented** GitHub endpoint (the one used by the official editor extensions). It may change without notice.
 
