@@ -181,11 +181,12 @@ Entry points:
 
 | File           | Used by                                                                                       |
 | -------------- | --------------------------------------------------------------------------------------------- |
-| `src/tui.tsx`  | opencode 1.x when referenced as a file                                                        |
-| `tui.ts`       | opencode 2.x when the directory is referenced (re-exports `src/tui.tsx`)                       |
-| `dist/tui.js`  | `./tui` export in `package.json`, used if the directory is installed as a package (needs `npm run build`) |
+| `src/tui.tsx`  | opencode 1.x when referenced as a file; `./tui` export in `package.json` (resolved first by opencode ≥ 2.2) |
+| `tui.ts`       | opencode 2.x < 2.2 when the directory is referenced (re-exports `src/tui.tsx`)                 |
 
-`npm run build` precompiles the JSX with Babel + `babel-preset-solid` (`universal` mode, targeting `@opentui/solid`), because opencode 1.x does not transform JSX inside `node_modules`. At runtime, opencode resolves `@opentui/solid` and `solid-js` to its own copies, so the plugin has no runtime dependencies.
+The `./tui` export must point to a file present in the git clone: since opencode 2.2, a missing target makes the plugin silently ignored. `dist/` is not committed, so the export targets the source.
+
+`npm run build` (optional, output not used by the git-clone install) precompiles the JSX with Babel + `babel-preset-solid` (`universal` mode, targeting `@opentui/solid`), because opencode 1.x does not transform JSX inside `node_modules`. At runtime, opencode resolves `@opentui/solid` and `solid-js` to its own copies, so the plugin has no runtime dependencies.
 
 ## License
 
