@@ -46,6 +46,11 @@ type Options = {
    * context/cost details) whenever the session sidebar is hidden (default: true).
    */
   bottomBar: boolean
+  /**
+   * GitHub host to query, for GitHub Enterprise (e.g. "cagip.ghe.com" or "https://cagip.ghe.com").
+   * Default: the `enterpriseUrl` stored by opencode with the Copilot credentials, else github.com.
+   */
+  enterpriseUrl?: string
 }
 
 const ALL_DAYS: ReadonlySet<number> = new Set([0, 1, 2, 3, 4, 5, 6])
@@ -83,6 +88,7 @@ function resolveOptions(raw: Readonly<Record<string, unknown>> | undefined): Opt
     order: num(raw?.order, 50),
     workDays: parseWorkDays(raw?.workDays),
     bottomBar: raw?.bottomBar !== false,
+    enterpriseUrl: typeof raw?.enterpriseUrl === "string" && raw.enterpriseUrl.trim() ? raw.enterpriseUrl : undefined,
   }
 }
 
@@ -150,21 +156,33 @@ function dataDir() {
   return join(base, "opencode")
 }
 
+type Credential = {
+  token: string
+  /** GitHub Enterprise host the token belongs to, as stored by opencode (e.g. "cagip.ghe.com"). */
+  enterpriseUrl?: string
+}
+
+function credentialFrom(value: any, token: unknown): Credential | undefined {
+  if (typeof token !== "string" || !token) return undefined
+  const enterpriseUrl = typeof value?.enterpriseUrl === "string" && value.enterpriseUrl ? value.enterpriseUrl : undefined
+  return { token, enterpriseUrl }
+}
+
 /** opencode 1.x: credentials live in `<data>/auth.json`. */
-async function tokenFromAuthFile(): Promise<string | undefined> {
+async function credentialFromAuthFile(): Promise<Credential | undefined> {
   try {
     const auth = JSON.parse(await readFile(join(dataDir(), "auth.json"), "utf8"))
     for (const id of COPILOT_IDS) {
       const entry = auth?.[id]
-      const token = entry?.refresh || entry?.access || entry?.key
-      if (token) return token
+      const credential = credentialFrom(entry, entry?.refresh || entry?.access || entry?.key)
+      if (credential) return credential
     }
   } catch {}
   return undefined
 }
 
 /** opencode 2.x: credentials live in the `credential` table of `<data>/opencode.db`. */
-async function tokenFromDatabase(): Promise<string | undefined> {
+async function credentialFromDatabase(): Promise<Credential | undefined> {
   const configured = process.env.OPENCODE_DB
   const file = configured ? (isAbsolute(configured) ? configured : join(dataDir(), configured)) : join(dataDir(), "opencode.db")
   if (!existsSync(file)) return undefined
@@ -188,8 +206,8 @@ async function tokenFromDatabase(): Promise<string | undefined> {
       .all(...COPILOT_IDS)
     for (const row of rows) {
       const value = typeof row.value === "string" ? JSON.parse(row.value) : row.value
-      const token = value?.type === "oauth" ? value.refresh || value.access : value?.key
-      if (token) return token
+      const credential = credentialFrom(value, value?.type === "oauth" ? value.refresh || value.access : value?.key)
+      if (credential) return credential
     }
   } catch {
   } finally {
@@ -200,15 +218,32 @@ async function tokenFromDatabase(): Promise<string | undefined> {
   return undefined
 }
 
-async function readToken(preferDatabase: boolean): Promise<string | undefined> {
+async function readCredential(preferDatabase: boolean): Promise<Credential | undefined> {
   const env = process.env.COPILOT_QUOTA_TOKEN
-  if (env) return env
-  const sources = preferDatabase ? [tokenFromDatabase, tokenFromAuthFile] : [tokenFromAuthFile, tokenFromDatabase]
+  if (env) return { token: env }
+  const sources = preferDatabase
+    ? [credentialFromDatabase, credentialFromAuthFile]
+    : [credentialFromAuthFile, credentialFromDatabase]
   for (const source of sources) {
-    const token = await source()
-    if (token) return token
+    const credential = await source()
+    if (credential) return credential
   }
   return undefined
+}
+
+/**
+ * REST API base URL for a GitHub host, as used by opencode's Copilot auth:
+ * github.com -> https://api.github.com, cagip.ghe.com -> https://api.cagip.ghe.com.
+ * Accepts a bare host or a URL ("https://cagip.ghe.com/").
+ */
+function apiBaseUrl(host: string | undefined) {
+  const domain = (host ?? "")
+    .trim()
+    .replace(/^https?:\/\//i, "")
+    .replace(/\/.*$/, "")
+    .replace(/^api\./i, "")
+    .toLowerCase()
+  return `https://api.${domain || "github.com"}`
 }
 
 /* -------------------------------------------------------------------------- */
@@ -235,12 +270,13 @@ class QuotaError extends Error {
   }
 }
 
-async function fetchQuota(preferDatabase: boolean): Promise<Quota> {
-  const token = await readToken(preferDatabase)
-  if (!token) throw new QuotaError("noAuth")
-  const res = await fetch("https://api.github.com/copilot_internal/user", {
+async function fetchQuota(preferDatabase: boolean, enterpriseUrl?: string): Promise<Quota> {
+  const credential = await readCredential(preferDatabase)
+  if (!credential) throw new QuotaError("noAuth")
+  const host = process.env.COPILOT_QUOTA_ENTERPRISE_URL || enterpriseUrl || credential.enterpriseUrl
+  const res = await fetch(`${apiBaseUrl(host)}/copilot_internal/user`, {
     headers: {
-      Authorization: `token ${token}`,
+      Authorization: `token ${credential.token}`,
       Accept: "application/json",
       "Editor-Version": "vscode/1.99.0",
       "X-Github-Api-Version": "2025-04-01",
@@ -391,7 +427,7 @@ function start(host: Host): () => void {
     inflight = true
     last = Date.now()
     try {
-      setQuota(await fetchQuota(host.preferDatabase))
+      setQuota(await fetchQuota(host.preferDatabase, opts.enterpriseUrl))
       setError(undefined)
     } catch (e: any) {
       setError(e instanceof QuotaError && e.code !== "http" ? t[e.code] : (e?.message ?? String(e)))

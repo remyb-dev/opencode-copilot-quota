@@ -91,6 +91,17 @@ Then restart opencode (1.x), or wait for the automatic reload (2.x).
 | `order`          | `50`        | Position in the sidebar, lower = higher (opencode 1.x only).                     |
 | `workDays`       | every day   | Worked days of the week, `1` = Monday … `7` = Sunday. See below.                 |
 | `bottomBar`      | `true`      | Compact summary in the status line when the sidebar is hidden.                   |
+| `enterpriseUrl`  | auto        | GitHub Enterprise host, e.g. `"cagip.ghe.com"`. See below.                       |
+
+### GitHub Enterprise
+
+When opencode is connected to GitHub Copilot through a GitHub Enterprise host (`/connect` → GitHub Copilot → Enterprise), the host it stores with the credentials (`enterpriseUrl`) is used automatically, and the quota is read from `https://api.<host>/copilot_internal/user` (e.g. `https://api.cagip.ghe.com`). To force it, set the `enterpriseUrl` option or the `COPILOT_QUOTA_ENTERPRISE_URL` environment variable (which takes precedence); a bare host or a URL is accepted:
+
+```json
+{ "enterpriseUrl": "https://cagip.ghe.com" }
+```
+
+A `401` error usually means the token was sent to the wrong host (e.g. an enterprise token to `api.github.com`).
 
 ### Worked days
 
@@ -155,6 +166,8 @@ It then calls:
 ```
 GET https://api.github.com/copilot_internal/user
 ```
+
+(or `https://api.<host>/copilot_internal/user` for GitHub Enterprise)
 
 and uses `quota_snapshots.premium_interactions` (`entitlement`, `remaining`, `credits_used`, `percent_remaining`, `overage_count`) and `quota_reset_date_utc`. The token is never sent anywhere else.
 
