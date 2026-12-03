@@ -13,9 +13,9 @@ import type { BoxRenderable, Renderable, RGBA } from "@opentui/core"
 import { useTerminalDimensions, type JSX } from "@opentui/solid"
 import { createEffect, createSignal, on, onCleanup, Show, type Accessor } from "solid-js"
 import { existsSync } from "fs"
-import { readFile } from "fs/promises"
+import { mkdir, readFile, rename, writeFile } from "fs/promises"
 import { homedir } from "os"
-import { isAbsolute, join } from "path"
+import { dirname, isAbsolute, join } from "path"
 
 const PLUGIN_ID = "copilot-quota"
 
@@ -118,6 +118,8 @@ const MESSAGES = {
     perWorkDay: "/wd",
     compactBudget: "budget",
     compactUsage: "usage",
+    today: "Today",
+    compactToday: "today",
   },
   fr: {
     locale: "fr-FR",
@@ -140,6 +142,8 @@ const MESSAGES = {
     perWorkDay: "/j ouvré",
     compactBudget: "budget",
     compactUsage: "conso",
+    today: "Aujourd'hui",
+    compactToday: "auj.",
   },
 } as const
 
@@ -259,6 +263,8 @@ type Quota = {
   overageCount: number
   resetAt: Date
   plan?: string
+  /** Credits consumed since local midnight, when it could be tracked (see trackToday). */
+  usedToday?: number
 }
 
 class QuotaError extends Error {
@@ -289,7 +295,7 @@ async function fetchQuota(preferDatabase: boolean, enterpriseUrl?: string): Prom
   if (!q) throw new QuotaError("noQuota")
   const entitlement = Number(q.entitlement ?? 0)
   const remaining = Number(q.remaining ?? q.quota_remaining ?? 0)
-  return {
+  const quota: Quota = {
     entitlement,
     remaining,
     used: Number(q.credits_used ?? entitlement - remaining),
@@ -299,6 +305,76 @@ async function fetchQuota(preferDatabase: boolean, enterpriseUrl?: string): Prom
     resetAt: new Date(body.quota_reset_date_utc ?? body.quota_reset_date),
     plan: body.copilot_plan,
   }
+  if (!quota.unlimited) quota.usedToday = await trackToday(apiBaseUrl(host), quota)
+  return quota
+}
+
+/* -------------------------------------------------------------------------- */
+/* Daily usage tracking                                                       */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The API only exposes the credits used since the start of the billing period. To know what
+ * was consumed today, the counter is persisted locally (one entry per GitHub host):
+ * - `baseline`: value of the counter at the start of `day` (local date)
+ * - `last`: last observed value, used as the next day's baseline
+ * Shared by every opencode instance; read-modify-write races only affect a single observation.
+ */
+type DailyEntry = { day: string; baseline: number; last: number; resetAt: string }
+
+function stateFile() {
+  const base = process.env.XDG_STATE_HOME || join(homedir(), ".local", "state")
+  return join(base, "opencode", "copilot-quota.json")
+}
+
+function localDay(d: Date) {
+  const pad = (n: number) => String(n).padStart(2, "0")
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+}
+
+function startOfLocalDay(t: number) {
+  const d = new Date(t)
+  d.setHours(0, 0, 0, 0)
+  return d.getTime()
+}
+
+async function trackToday(key: string, q: Quota): Promise<number | undefined> {
+  const file = stateFile()
+  let store: Record<string, DailyEntry> = {}
+  try {
+    const parsed = JSON.parse(await readFile(file, "utf8"))
+    if (parsed && typeof parsed === "object") store = parsed
+  } catch {}
+
+  const now = Date.now()
+  const today = localDay(new Date(now))
+  const resetAt = q.resetAt.toISOString()
+  const entry = store[key]
+  let baseline: number
+  if (!entry || typeof entry.baseline !== "number" || typeof entry.last !== "number") {
+    // first observation ever: what was consumed earlier today is unknown
+    baseline = q.used
+  } else if (entry.resetAt !== resetAt) {
+    // new billing period: the counter restarted from 0 at the period start
+    const periodStart = new Date(q.resetAt)
+    periodStart.setUTCMonth(periodStart.getUTCMonth() - 1)
+    baseline = periodStart.getTime() >= startOfLocalDay(now) ? 0 : q.used
+  } else if (entry.day !== today) {
+    // first observation of the day: start from the last value seen before today
+    baseline = entry.last
+  } else {
+    baseline = entry.baseline
+  }
+  if (baseline > q.used) baseline = q.used
+
+  store[key] = { day: today, baseline, last: q.used, resetAt }
+  try {
+    await mkdir(dirname(file), { recursive: true })
+    const tmp = `${file}.${process.pid}.tmp`
+    await writeFile(tmp, JSON.stringify(store, null, 2))
+    await rename(tmp, file)
+  } catch {}
+  return q.used - baseline
 }
 
 /* -------------------------------------------------------------------------- */
@@ -373,7 +449,15 @@ function stats(q: Quota, workDays: WorkDays) {
   // calendar days until the remaining credits run out at the current pace
   const runoutDays =
     perDayUsed > 0 ? (addWorkDays(now, q.remaining / perDayUsed, workDays) - now) / DAY : Infinity
-  return { daysLeft, workDaysLeft, periodWorkDays, perDayUsed, perDayBudget, projected, runoutDays }
+  // today's budget, as of this morning: remaining credits at midnight spread over the worked
+  // days left from midnight (so it does not shrink while consuming today)
+  const todayWorked = isWorkDay(new Date(now), workDays)
+  const workDaysFromToday = workDaysBetween(startOfLocalDay(now), reset, workDays)
+  const todayBudget =
+    q.usedToday === undefined || !todayWorked
+      ? undefined
+      : (q.remaining + q.usedToday) / Math.max(1, workDaysFromToday)
+  return { daysLeft, workDaysLeft, periodWorkDays, perDayUsed, perDayBudget, projected, runoutDays, todayBudget }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -492,16 +576,23 @@ function statusColor(q: Quota, s: ReturnType<typeof stats>, c: Colors) {
   return c.success
 }
 
+/** Today's usage: warning when above today's budget (no budget on non-worked days). */
+function todayColor(q: Quota, s: ReturnType<typeof stats>, c: Colors) {
+  return s.todayBudget !== undefined && (q.usedToday ?? 0) > s.todayBudget ? c.warning : c.text
+}
+
 type Segment = { text: string; fg: RGBA }
 
 /**
  * One-line summary for the bottom bar, ending with a separator. From the most to the least
  * complete variant, the first one that fits in `width` columns is shown:
- *   `Copilot 20% · 6 000 · budget 750 · usage 1 852 /d · ⚠ ~5 d  │`
+ *   `Copilot 20% · 6 000 · today 120 · budget 750 · usage 1 852 /d · ⚠ ~5 d  │`
+ *   `Copilot 20% · today 120 · budget 750 · usage 1 852 /d · ⚠ ~5 d  │`
  *   `Copilot 20% · budget 750 · usage 1 852 /d · ⚠ ~5 d  │`
+ *   `Copilot 20% · today 120 · ⚠ ~5 d  │`
  *   `Copilot 20% · ⚠ ~5 d  │`
- * Usage is in warning color when above the budget; `⚠ ~N d` only appears when the projection
- * exceeds the quota.
+ * Usage is in warning color when above the budget (today's usage when above today's budget);
+ * `⚠ ~N d` only appears when the projection exceeds the quota.
  */
 function CompactQuotaView(props: ViewProps & { width: Accessor<number>; strict?: boolean }) {
   const t = props.t
@@ -520,6 +611,14 @@ function CompactQuotaView(props: ViewProps & { width: Accessor<number>; strict?:
     const s = stats(q, props.workDays)
     const percent = { text: `${Math.round(q.percentRemaining)}%`, fg: statusColor(q, s, col) }
     const remaining = [sep, { text: fmt(q.remaining), fg: col.text }]
+    const today =
+      q.usedToday === undefined
+        ? []
+        : [
+            sep,
+            { text: `${t.compactToday} `, fg: col.muted },
+            { text: fmt(q.usedToday), fg: todayColor(q, s, col) },
+          ]
     const rates = [
       sep,
       { text: `${t.compactBudget} `, fg: col.muted },
@@ -534,8 +633,10 @@ function CompactQuotaView(props: ViewProps & { width: Accessor<number>; strict?:
         ? [sep, { text: `⚠ ~${Math.floor(s.runoutDays)} ${t.days}`, fg: col.warning }]
         : []
     const variants = [
-      [head, percent, ...remaining, ...rates, ...runout, end],
+      [head, percent, ...remaining, ...today, ...rates, ...runout, end],
+      [head, percent, ...today, ...rates, ...runout, end],
       [head, percent, ...rates, ...runout, end],
+      [head, percent, ...today, ...runout, end],
       [head, percent, ...runout, end],
     ]
     const length = (v: Segment[]) => v.reduce((n, seg) => n + seg.text.length, 0)
@@ -595,6 +696,13 @@ function QuotaView(props: ViewProps) {
                 {partialWeek ? t.budgetWork : t.budget} <span style={{ fg: c().text }}>{fmt(s().perDayBudget)}</span> ·{" "}
                 {partialWeek ? t.usageWork : t.usage} <span style={{ fg: c().text }}>{fmt(s().perDayUsed)}</span>
               </text>
+              <Show when={q().usedToday !== undefined}>
+                <text fg={c().muted}>
+                  {t.today}{" "}
+                  <span style={{ fg: todayColor(q(), s(), c()) }}>{fmt(q().usedToday!)}</span>
+                  {s().todayBudget !== undefined ? ` / ${fmt(s().todayBudget!)}` : ""}
+                </text>
+              </Show>
               <text fg={s().projected > q().entitlement ? c().warning : c().muted}>
                 {s().projected > q().entitlement
                   ? t.runout(Math.floor(s().runoutDays))

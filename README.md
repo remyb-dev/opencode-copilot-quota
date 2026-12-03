@@ -10,6 +10,7 @@ Copilot (business)
 22 679 / 30 000 remaining (76%)
 Reset Nov 1 · 19 d
 Budget/day 1 237 · usage/day 578
+Today 120 / 1 250
 End-of-month projection 17 917
 ```
 
@@ -17,6 +18,7 @@ End-of-month projection 17 917
 - **Remaining / total credits** and percentage
 - **Reset date** and days left in the billing period
 - **Daily budget** (what you can spend per day until the reset) vs. your **actual daily usage**
+- **Credits consumed today** vs. today's budget (see [Today's usage](#todays-usage))
 - **Projection** at the end of the period, or a warning `Runs out in ~N d at current pace`
 - Overage count when relevant
 - **Compact one-line summary in the bottom status line** when the sidebar is hidden
@@ -127,15 +129,26 @@ Budget/workday 1 745 · usage/workday 810
 
 The `Runs out in ~N d` warning remains expressed in calendar days. Invalid values are ignored; an empty or invalid list means every day.
 
+### Today's usage
+
+The API only returns the credits used since the start of the billing period, so the plugin remembers the counter locally, per GitHub host, in `~/.local/state/opencode/copilot-quota.json` (`$XDG_STATE_HOME` is honored). Today's usage is the current counter minus its value at the start of the day, i.e. the last value observed before today.
+
+It is shown as `Today 120 / 1 250`: credits consumed since local midnight / today's budget (remaining credits at midnight spread over the worked days left, so it does not shrink as you consume). The figure turns yellow above the budget. On a non-worked day (with `workDays`) only the usage is shown.
+
+Limits:
+
+- the very first time the plugin runs, today's earlier usage is unknown and the counter starts at 0;
+- usage made elsewhere (VS Code, github.com…) between the last observation of a previous day and midnight is counted as today's.
+
 ### Bottom bar
 
 When the session sidebar is hidden (narrow terminal, or toggled off with `session.sidebar.toggle`), a one-line summary is shown in the status line at the very bottom, just left of the session context details:
 
 ```
-~/dev/my-project     Copilot 20% · 6 000 · budget 750 · usage 1 852 /d · ⚠ ~5 d  │  45.2K (23%)  ctrl+p commands
+~/dev/my-project     Copilot 20% · 6 000 · today 120 · budget 750 · usage 1 852 /d · ⚠ ~5 d  │  45.2K (23%)  ctrl+p commands
 ```
 
-Remaining percentage (colored like the progress bar), remaining credits, daily budget and daily usage (`/wd` with `workDays`; usage turns yellow when above the budget), and the run-out delay when the projection exceeds the quota, followed by a separator. When space is short, the remaining credits, then the budget and usage, are dropped (`Copilot 20% · ⚠ ~5 d  │`); opencode's own details are never truncated, the directory is. It disappears as soon as the sidebar is shown again, stays visible while a response is being generated, and is hidden while opencode shows a retry message on that line (or, during generation, when even the shortest variant does not fit next to the spinner).
+Remaining percentage (colored like the progress bar), remaining credits, credits consumed today (yellow above today's budget), daily budget and daily usage (`/wd` with `workDays`; usage turns yellow when above the budget), and the run-out delay when the projection exceeds the quota, followed by a separator. When space is short, the remaining credits, then today's usage, then the budget and usage, are dropped (`Copilot 20% · ⚠ ~5 d  │`); opencode's own details are never truncated, the directory is. It disappears as soon as the sidebar is shown again, stays visible while a response is being generated, and is hidden while opencode shows a retry message on that line (or, during generation, when even the shortest variant does not fit next to the spinner).
 
 Set `"bottomBar": false` to disable it. How it is inserted depends on the opencode version:
 
