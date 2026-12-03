@@ -108,9 +108,9 @@ const MESSAGES = {
     days: "d",
     workDays: "wd",
     budget: "Budget/day",
-    usage: "usage/day",
+    usage: "Usage/day",
     budgetWork: "Budget/workday",
-    usageWork: "usage/workday",
+    usageWork: "Usage/workday",
     runout: (d: number) => `Runs out in ~${d} d at current pace`,
     projection: "End-of-month projection",
     overage: "Overage",
@@ -132,9 +132,9 @@ const MESSAGES = {
     days: "j",
     workDays: "j ouvrés",
     budget: "Budget/jour",
-    usage: "conso/jour",
+    usage: "Conso/jour",
     budgetWork: "Budget/j ouvré",
-    usageWork: "conso/j ouvré",
+    usageWork: "Conso/j ouvré",
     runout: (d: number) => `Épuisé dans ~${d} j au rythme actuel`,
     projection: "Projection fin de mois",
     overage: "Dépassement",
@@ -693,7 +693,9 @@ function QuotaView(props: ViewProps) {
                 {partialWeek ? ` (${Math.ceil(s().workDaysLeft)} ${t.workDays})` : ""}
               </text>
               <text fg={c().muted}>
-                {partialWeek ? t.budgetWork : t.budget} <span style={{ fg: c().text }}>{fmt(s().perDayBudget)}</span> ·{" "}
+                {partialWeek ? t.budgetWork : t.budget} <span style={{ fg: c().text }}>{fmt(s().perDayBudget)}</span>
+              </text>
+              <text fg={c().muted}>
                 {partialWeek ? t.usageWork : t.usage} <span style={{ fg: c().text }}>{fmt(s().perDayUsed)}</span>
               </text>
               <Show when={q().usedToday !== undefined}>

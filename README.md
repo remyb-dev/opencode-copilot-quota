@@ -9,7 +9,8 @@ Copilot (business)
 ██████████████████░░░░░░
 22 679 / 30 000 remaining (76%)
 Reset Nov 1 · 19 d
-Budget/day 1 237 · usage/day 578
+Budget/day 1 237
+Usage/day 578
 Today 120 / 1 250
 End-of-month projection 17 917
 ```
@@ -120,11 +121,12 @@ By default every calendar day counts. If you only use Copilot on some days of th
 | `[1, 2, 4, 5]`    | Every weekday but Wednesday     |
 | `[0, 1, 2, 3, 4]` | Sunday to Thursday              |
 
-The daily usage, the daily budget, the projection and the bar color are then computed over **worked days only** (weekdays are evaluated in local time). The labels become `Budget/workday` / `usage/workday`, and the reset line also shows the worked days left:
+The daily usage, the daily budget, the projection and the bar color are then computed over **worked days only** (weekdays are evaluated in local time). The labels become `Budget/workday` / `Usage/workday`, and the reset line also shows the worked days left:
 
 ```
 Reset Nov 1 · 19 d (13 wd)
-Budget/workday 1 745 · usage/workday 810
+Budget/workday 1 745
+Usage/workday 810
 ```
 
 The `Runs out in ~N d` warning remains expressed in calendar days. Invalid values are ignored; an empty or invalid list means every day.
